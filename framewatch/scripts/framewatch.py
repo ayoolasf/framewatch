@@ -119,27 +119,33 @@ def captions(d, info):
 
 def transcribe(d, video):
     """faster-whisper large-v3 on CPU. Slow; meant to run in the background."""
-    wav = d / "audio16k.wav"
-    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
     try:
+        import numpy as np
         from faster_whisper import WhisperModel
     except ImportError:
         (d / "transcript.txt").write_text("(no captions, and faster-whisper is not installed: pip install faster-whisper)", encoding="utf-8")
         return
+    # decode with ffmpeg ourselves: some PyAV versions break faster-whisper's own decoder
+    pcm = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
+                          "-f", "s16le", "-"], capture_output=True).stdout
+    audio = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    if not audio.size:
+        (d / "transcript.txt").write_text("(no audio track)", encoding="utf-8")
+        return
     os.environ.setdefault("OMP_NUM_THREADS", "4")
     model = WhisperModel(os.environ.get("FRAMEWATCH_WHISPER", "large-v3"), device="cpu", compute_type="int8", cpu_threads=4)
-    segs, _ = model.transcribe(str(wav), beam_size=5, vad_filter=True)
+    segs, _ = model.transcribe(audio, beam_size=5, vad_filter=True)
     lines = [f"[{int(s.start) // 60}:{int(s.start) % 60:02d}] {s.text.strip()}" for s in segs]
     (d / "transcript.txt").write_text("\n".join(lines) or "(no speech found)", encoding="utf-8")
-    wav.unlink(missing_ok=True)
 
 
 def start_background_transcribe(d, video):
     flags = 0
     if os.name == "nt":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW | 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+    log = open(d / "transcribe.log", "w", encoding="utf-8")  # a failed background run leaves its reason here
     subprocess.Popen([sys.executable, "-X", "utf8", __file__, "_transcribe", str(d), str(video)],
-                     creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=os.name != "nt")
+                     creationflags=flags, stdout=log, stderr=log, start_new_session=os.name != "nt")
 
 
 # ---------- cuts and picks ----------
@@ -444,7 +450,12 @@ def list_cached(_):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_transcribe"]:
-        return transcribe(pathlib.Path(argv[1]), argv[2])
+        d = pathlib.Path(argv[1])
+        try:
+            return transcribe(d, argv[2])
+        except BaseException as e:  # never fail silently: the report shows this instead of waiting forever
+            (d / "transcript.txt").write_text(f"(transcription failed: {type(e).__name__}: {e}; see transcribe.log)", encoding="utf-8")
+            raise
     cmds = {"zoom": zoom, "frame": frame, "compare": compare, "list": list_cached}
     if argv[:1] and argv[0] in cmds:
         ap = argparse.ArgumentParser(prog=f"framewatch {argv[0]}")
